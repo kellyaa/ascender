@@ -635,6 +635,55 @@ def test_unticked_items_are_left_waiting(real):
     assert sorted(routine_ids(w.ws)) == sorted([plans[0], fact["item"]])
 
 
+def _event_fails_for(monkeypatch, iid: str) -> None:
+    """apply.answer acts, then its inbox-answered event fails for `iid`,
+    so the item stays open though Ascender acted on it."""
+    real_append = apply_mod.ledger.append
+
+    def append(path, evs, *a, **kw):
+        if any(e.get("kind") == "inbox-answered" and (e.get("detail") or {}).get("item_id")
+               == iid for e in evs):
+            raise OSError("the events file could not be written (made up)")
+        return real_append(path, evs, *a, **kw)
+    monkeypatch.setattr(apply_mod.ledger, "append", append)
+
+
+@pytest.mark.parametrize("which", ["plan", "fact"])
+def test_an_answer_acted_on_but_not_closed_says_so(real, monkeypatch, which):
+    """The plan's approval or the fact's approval is written, then the
+    event fails: the page says Ascender acted on it, not "Not recorded"."""
+    w, ui, plans, fact = real
+    first, failing = (plans[0], plans[1]) if which == "plan" else (plans[0], fact["item"])
+    _event_fails_for(monkeypatch, failing)
+    st, _, page = ui.act(pages.ROUTINE_ACTION, form(w.ws, first, failing))
+    assert st == 400, page
+    text = html.unescape(page)
+    assert inbox.status(w.ws, inbox.find_item(w.ws, failing)) == "open"
+    assert f"({failing}): Ascender acted on it, but its answer was not fully recorded" in text
+    assert "Not recorded: " not in text
+    if which == "plan":
+        assert store.LocalWorkQueue(w.ws).get("p1-20261121-y")["plan"]["approved"]
+    else:
+        assert "state: draft" not in (w.ws / fact["path"]).read_text(encoding="utf-8")
+
+
+def test_an_answer_that_failed_before_acting_is_not_recorded(real, monkeypatch):
+    w, ui, plans, fact = real
+    real_answer = apply_mod.answer
+
+    def fails_before(ws_, iid, **kw):
+        if iid == plans[1]:
+            raise store.CaseError("made-up failure before acting")
+        return real_answer(ws_, iid, **kw)
+    monkeypatch.setattr(apply_mod, "answer", fails_before)
+    st, _, page = ui.act(pages.ROUTINE_ACTION, form(w.ws, plans[0], plans[1]))
+    assert st == 400, page
+    text = html.unescape(page)
+    assert "Not recorded: " in text and f"({plans[1]}), because made-up failure" in text
+    assert "Ascender acted on it" not in text
+    assert not (store.LocalWorkQueue(w.ws).get("p1-20261121-y")["plan"] or {}).get("approved")
+
+
 def test_a_fact_whose_verdict_changed_meanwhile_is_refused(real):
     from test_routine_148 import _verdict
     w, ui, plans, fact = real
@@ -683,6 +732,17 @@ def test_a_paused_finding_goes_on_as_your_own_answer(paused):
     [ev] = [e for e in events(root) if e["kind"] == "inbox-answered"]
     assert (ev["who"], ev["source"], ev["detail"]["choice"]) == (WHO, "ui", "keep-going")
     no_rule_approvals(root)
+
+
+def test_a_paused_finding_gone_on_but_not_closed_says_so(paused, monkeypatch):
+    root, ui, iid = paused
+    _event_fails_for(monkeypatch, iid)
+    st, _, page = ui.act(pages.ROUTINE_ACTION, form(root, iid))
+    assert st == 400, page
+    text = html.unescape(page)
+    assert f"({iid}): Ascender acted on it, but its answer was not fully recorded" in text
+    assert "Not recorded: " not in text
+    assert store.LocalWorkQueue(root).get(CID)["waiting"] is None
 
 
 def _recommend_again(root, iid, choice, *, keep_item):

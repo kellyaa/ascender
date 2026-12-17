@@ -847,6 +847,31 @@ def _routine_checks(ws: Path, form: Mapping[str, Sequence[str]]
     return who, _check_each(ws, ticks, one, noun="routine item")
 
 
+def _acted_bytes(ws: Path, item: Mapping[str, Any]) -> list[Optional[bytes]]:
+    """The bytes of what answering a routine item acts on (None: no such
+    file): its finding's case.json, and for a fact its fact file. Compared
+    before and after an answer that failed part way, to say whether
+    Ascender acted on it."""
+    from ascender import knowledge
+    paths: list[Path] = []
+    cid = str(item.get("case_id") or "")
+    if cid:
+        paths.append(store.case_dir(ws, cid) / store.CASE_FILE)
+    if item.get("kind") == "fact-approval":
+        for rel in list(item.get("refs") or [])[:1]:
+            try:
+                paths.append(knowledge.path_of(ws, str(rel)))
+            except (knowledge.KnowledgeError, OSError, ValueError):
+                pass
+    out: list[Optional[bytes]] = []
+    for p in paths:
+        try:
+            out.append(p.read_bytes())
+        except OSError:
+            out.append(None)
+    return out
+
+
 def _is_go(item: Mapping[str, Any], choice: str) -> bool:
     return item.get("kind") in inbox.GO_KINDS and choice == inbox.GO
 
@@ -874,17 +899,25 @@ def _routine_approve(ws, form, step, environ, tools=None):
     who, ticked = _routine_checks(ws, form)
     if step == "do":
         choices = {str(i["item_id"]): c for i, _t, c, _d in ticked}
+        before: dict[str, list[Optional[bytes]]] = {}
 
         def record(item: Mapping[str, Any]) -> None:
             choice = choices[str(item["item_id"])]
             code = str(item.get("short_code") or "")
+            before[str(item["item_id"])] = _acted_bytes(ws, item)
             apply_mod.answer(ws, str(item["item_id"]), choice=choice, who=who, source=SOURCE,
                              quote=PAGE_GO_QUOTE.format(code=code) if _is_go(item, choice)
                              else None, tools=tools, environ=environ)
 
         def half(item: Mapping[str, Any]) -> bool:
+            # apply.answer acts first (the plan's approval, the paused
+            # finding's choice, the fact's approval), then writes its event,
+            # then closes the item: so read what it acts on, not only the item.
+            iid = str(item["item_id"])
+            if iid in before and _acted_bytes(ws, item) != before[iid]:
+                return True
             try:
-                return inbox.status(ws, inbox.find_item(ws, str(item["item_id"]))) != "open"
+                return inbox.status(ws, inbox.find_item(ws, iid)) != "open"
             except (inbox.InboxError, OSError, ValueError):
                 return False
         _one_by_one([(i, t) for i, t, _c, _d in ticked], record,
